@@ -9,7 +9,7 @@ def lower_dot(program, tensor_cores):
     m, k = values[a].shape
     _, n = values[b].shape
     inputs = [v for v in values if v.op == 'input']
-    types = [f'memref<{v.shape[0]}x{v.shape[1]}x{v.dtype}>' for v in inputs]
+    types = ['memref<' + 'x'.join((*map(str, v.shape), v.dtype)) + '>' for v in inputs]
     types.append(f'memref<{m}x{n}xf32>')
     if tensor_cores and all(dim % 16 == 0 for dim in (m,k,n)):
         return wmma(program.name, a, b, types, m, k, n)

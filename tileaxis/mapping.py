@@ -40,7 +40,10 @@ def arithmetic(b, op, args):
 
 def lower(program):
     inputs = [v for v in program.values if v.op == 'input']
-    if any(v.dtype != 'f32' or v.op == 'dot' for v in program.values):
+    live = program.used_values()
+    used = [program.values[i] for i in sorted(live)]
+    sources = [v for v in used if v.op == 'input']
+    if any(v.dtype != 'f32' or v.op == 'dot' for v in used):
         raise ValueError('FP16 inputs require a terminal dot operation')
     result = program.values[program.result]
     if not result.shape:
@@ -49,11 +52,11 @@ def lower(program):
     b = Builder()
     row = b.value('gpu.block_id x')
     lane = b.value('gpu.thread_id x')
-    rowwise = any(v.op in ('sum_row', 'max_row') for v in program.values)
-    rowwise |= any(v.shape != result.shape for v in inputs)
+    rowwise = any(v.op in ('sum_row', 'max_row') for v in used)
+    rowwise |= any(v.shape != result.shape for v in sources)
     threads = 32 if rowwise else 128
-    width = max(v.shape[-1] for v in inputs) if rowwise else prod(result.shape)
-    rows = max((v.shape[0] if len(v.shape) == 2 else 1) for v in inputs)
+    width = max(v.shape[-1] for v in sources) if rowwise else prod(result.shape)
+    rows = max((v.shape[0] if len(v.shape) == 2 else 1) for v in sources)
     blocks = rows if rowwise else (width + threads-1)//threads
     items = (width + threads-1)//threads if rowwise else 1
     if items > 256:
@@ -70,7 +73,10 @@ def lower(program):
         masks.append(b.value(f'arith.cmpi ult, {actual}, {b.index(width)} : index'))
 
     regs = []
-    for v in program.values:
+    for value_id, v in enumerate(program.values):
+        if value_id not in live:
+            regs.append([])
+            continue
         if v.op == 'input':
             i, = v.args
             values = []
@@ -78,8 +84,13 @@ def lower(program):
                 if rowwise:
                     if v.shape[-1] == 1:
                         idx = row if len(v.shape) == 2 and v.shape[0] > 1 else b.index(0)
-                    elif len(v.shape) == 1 or v.shape[0] == 1:
-                        idx = col
+                    else:
+                        if v.shape[-1] != width:
+                            mask = b.value(f'arith.cmpi ult, {col}, {b.index(v.shape[-1])} : index')
+                            start = b.value(f'arith.muli {row}, {b.index(v.shape[-1])} : index')
+                            idx = b.value(f'arith.addi {start}, {col} : index')
+                        if len(v.shape) == 1 or v.shape[0] == 1:
+                            idx = col
                 value = b.value(f'scf.if {mask} -> (f32) {{')
                 load = b.value(f'memref.load %p{i}[{idx}] : {types[i]}')
                 b.lines += [f'scf.yield {load} : f32', '} else {', f'scf.yield {zero} : f32', '}']
@@ -109,5 +120,10 @@ def lower(program):
                 break
             idx = row
             valid = b.value(f'arith.cmpi eq, {lane}, {b.index(0)} : index')
+        elif rowwise and result.shape[-1] != width:
+            stride = b.index(result.shape[-1])
+            start = b.value(f'arith.muli {row}, {stride} : index')
+            idx = b.value(f'arith.addi {start}, {cols[slot]} : index')
+            valid = b.value(f'arith.cmpi ult, {cols[slot]}, {stride} : index')
         b.lines += [f'scf.if {valid} {{', f'memref.store {reg}, %p{len(inputs)}[{idx}] : {types[-1]}', '}']
     return b.gpu_module(program.name, types, threads), (blocks, 1, 1), threads

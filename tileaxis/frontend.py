@@ -20,6 +20,14 @@ class Program:
     values: list[Value]
     result: int
 
+    def used_values(self):
+        live = {self.result}
+        for i in reversed(range(len(self.values))):
+            value = self.values[i]
+            if i in live and value.op not in ('input', 'const'):
+                live.update(value.args)
+        return live
+
     def dump(self):
         return '\n'.join(f'%{i} = {v.op}{v.args} : {v.shape} {v.dtype}'
                          for i, v in enumerate(self.values)) + f'\nreturn %{self.result}\n'
