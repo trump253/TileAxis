@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(TileAxis LANGUAGES CXX)
+find_package(MLIR REQUIRED CONFIG)
+add_library(TileAxisPass MODULE cpp/WarpReduce.cpp)
+target_compile_features(TileAxisPass PRIVATE cxx_std_17)
+target_include_directories(TileAxisPass SYSTEM PRIVATE ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+target_link_libraries(TileAxisPass PRIVATE MLIR)

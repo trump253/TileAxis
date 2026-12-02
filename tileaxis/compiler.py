@@ -37,7 +37,11 @@ def build(program, device, specs, optimize):
     chip = f'sm_{major}{minor}'
     text, grid, threads = lower(program)
     worker = ROOT / 'lower_device.py'
-    inputs = (program.dump(), text, chip, optimize, worker.read_text(), tools_key(sdk, ptxas))
+    plugin = ROOT.parent/'build/libTileAxisPass.so'
+    if optimize and not plugin.is_file():
+        raise RuntimeError('build the C++ Pass with CMake or pass optimize=False')
+    pass_hash = sha256(plugin.read_bytes()).hexdigest() if optimize else None
+    inputs = (program.dump(), text, chip, pass_hash, worker.read_text(), tools_key(sdk, ptxas))
     key = sha256(repr(inputs).encode()).hexdigest()
     cache = Path(os.environ.get('TILEAXIS_CACHE', Path.home()/'.cache/tileaxis'))
     cache.mkdir(parents=True, exist_ok=True)
@@ -48,7 +52,13 @@ def build(program, device, specs, optimize):
             stage.mkdir()
             (stage/'tile.ir').write_text(program.dump())
             (stage/'gpu.mlir').write_text(text)
-            run([sdk/'bin/python', worker, stage/'gpu.mlir', stage/'device.mlir'])
+            source = stage/'gpu.mlir'
+            if optimize:
+                run([sdk/'bin/mlir-opt', f'--load-pass-plugin={plugin}',
+                     '--pass-pipeline=builtin.module(tileaxis-warp-reduce)', source,
+                     '-o', stage/'optimized.mlir'])
+                source = stage/'optimized.mlir'
+            run([sdk/'bin/python', worker, source, stage/'device.mlir'])
             run([sdk/'bin/mlir-translate', '--mlir-to-llvmir', stage/'device.mlir', '-o', stage/'kernel.ll'])
             run([sdk/'bin/llc', '-O3', '-mtriple=nvptx64-nvidia-cuda', f'-mcpu={chip}',
                  stage/'kernel.ll', '-o', stage/'kernel.ptx'])
