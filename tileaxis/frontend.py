@@ -2,6 +2,7 @@
 import ast
 from dataclasses import dataclass
 import inspect
+from . import language
 import textwrap
 
 
@@ -41,15 +42,31 @@ def trace(function, specs):
             return names[node.id]
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
             return emit('const', (float(node.value),), ())
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            op = node.func.id
+            if op in ('width', 'sum_row', 'max_row', 'rsqrt', 'exp') and len(node.args) == 1:
+                if function.__globals__.get(op) is not getattr(language, op):
+                    raise ValueError(f'unbound DSL primitive {op}')
+                arg = expr(node.args[0])
+                shape = values[arg].shape
+                if op == 'width' and shape:
+                    return emit('const', (float(shape[-1]),), ())
+                if op in ('sum_row', 'max_row'):
+                    if len(shape) != 2:
+                        raise ValueError('row reduction expects a matrix')
+                    return emit(op, [arg], (shape[0], 1))
+                if op in ('exp', 'rsqrt'):
+                    return emit(op, [arg], shape)
         if isinstance(node, ast.BinOp):
             op = {ast.Add: 'add', ast.Sub: 'sub', ast.Mult: 'mul', ast.Div: 'div'}.get(type(node.op))
             if op:
                 args = [expr(node.left), expr(node.right)]
                 a, b = [values[i].shape for i in args]
-                # Scalars and row vectors broadcast along the leading dimension.
-                if a and b and a != b and not (len(a) != len(b) and a[-1] == b[-1]):
+                dims = max(len(a), len(b))
+                pairs = list(zip((1,) * (dims-len(a)) + a, (1,) * (dims-len(b)) + b))
+                if any(x != y and x != 1 and y != 1 for x, y in pairs):
                     raise ValueError(f'incompatible tile shapes {a} and {b}')
-                return emit(op, args, max((a, b), key=len))
+                return emit(op, args, tuple(max(x, y) for x, y in pairs))
         raise ValueError(f'unsupported DSL expression at line {node.lineno}: {ast.unparse(node)}')
 
     for index, stmt in enumerate(tree.body):

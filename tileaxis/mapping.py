@@ -28,33 +28,84 @@ def memref(shape, dtype):
     return f'memref<{prod(shape)}x{dtype}>'
 
 
+def arithmetic(b, op, args):
+    if op == 'exp':
+        scale = b.value('arith.constant 1.4426950408889634 : f32')
+        power = b.value(f'arith.mulf {args[0]}, {scale} : f32')
+        return b.value(f'nvvm.inline_ptx "ex2.approx.ftz.f32 $0, $1;" ro({power} : f32) -> f32')
+    if op == 'rsqrt':
+        return b.value(f'nvvm.inline_ptx "rsqrt.approx.f32 $0, $1;" ro({args[0]} : f32) -> f32')
+    return b.value(f'arith.{op}f {args[0]}, {args[1]} : f32')
+
+
 def lower(program):
     inputs = [v for v in program.values if v.op == 'input']
     result = program.values[program.result]
-    shape = result.shape
-    if not shape:
+    if not result.shape:
         raise ValueError('a kernel must return a tile')
-    types = [memref(v.shape, v.dtype) for v in inputs] + [memref(shape, result.dtype)]
+    types = [memref(v.shape, v.dtype) for v in inputs] + [memref(result.shape, result.dtype)]
     b = Builder()
-    block = b.value('gpu.block_id x')
+    row = b.value('gpu.block_id x')
     lane = b.value('gpu.thread_id x')
-    threads = 128
-    base = b.value(f'arith.muli {block}, {b.index(threads)} : index')
-    pos = b.value(f'arith.addi {base}, {lane} : index')
-    limit = b.index(prod(shape))
-    valid = b.value(f'arith.cmpi ult, {pos}, {limit} : index')
-    b.lines.append(f'scf.if {valid} {{')
+    rowwise = any(v.op in ('sum_row', 'max_row') for v in program.values)
+    rowwise |= any(v.shape != result.shape for v in inputs)
+    threads = 32 if rowwise else 128
+    width = max(v.shape[-1] for v in inputs) if rowwise else prod(result.shape)
+    rows = max((v.shape[0] if len(v.shape) == 2 else 1) for v in inputs)
+    blocks = rows if rowwise else (width + threads-1)//threads
+    items = (width + threads-1)//threads if rowwise else 1
+    if items > 256:
+        raise ValueError('row kernel supports up to 8192 columns')
+    base = b.value(f'arith.muli {row}, {b.index(width if rowwise else threads)} : index')
+    cols, indices, masks = [], [], []
+    zero = b.value('arith.constant 0.0 : f32')
+    for slot in range(items):
+        col = b.value(f'arith.addi {lane}, {b.index(slot*threads)} : index')
+        idx = b.value(f'arith.addi {base}, {col} : index')
+        cols.append(col)
+        indices.append(idx)
+        actual = col if rowwise else idx
+        masks.append(b.value(f'arith.cmpi ult, {actual}, {b.index(width)} : index'))
+
     regs = []
     for v in program.values:
         if v.op == 'input':
             i, = v.args
-            idx = pos if v.shape == shape else b.value(f'arith.remui {pos}, {b.index(v.shape[-1])} : index')
-            reg = b.value(f'memref.load %p{i}[{idx}] : {types[i]}')
+            values = []
+            for col, idx, mask in zip(cols, indices, masks):
+                if rowwise:
+                    if v.shape[-1] == 1:
+                        idx = row if len(v.shape) == 2 and v.shape[0] > 1 else b.index(0)
+                    elif len(v.shape) == 1 or v.shape[0] == 1:
+                        idx = col
+                value = b.value(f'scf.if {mask} -> (f32) {{')
+                load = b.value(f'memref.load %p{i}[{idx}] : {types[i]}')
+                b.lines += [f'scf.yield {load} : f32', '} else {', f'scf.yield {zero} : f32', '}']
+                values.append(value)
         elif v.op == 'const':
-            reg = b.value(f'arith.constant {v.args[0]:.12e} : f32')
+            values = [b.value(f'arith.constant {v.args[0]:.12e} : f32')] * items
+        elif v.op in ('sum_row', 'max_row'):
+            neutral = zero if v.op == 'sum_row' else b.value('arith.constant 0xFF800000 : f32')
+            combine = 'addf' if v.op == 'sum_row' else 'maximumf'
+            acc = neutral
+            for slot, source in enumerate(regs[v.args[0]]):
+                # A second reduction over an already reduced row has width one.
+                bound = program.values[v.args[0]].shape[-1]
+                valid = b.value(f'arith.cmpi ult, {cols[slot]}, {b.index(bound)} : index')
+                masked = b.value(f'arith.select {valid}, {source}, {neutral} : f32')
+                acc = b.value(f'arith.{combine} {acc}, {masked} : f32')
+            operation = 'add' if v.op == 'sum_row' else 'maximumf'
+            values = [b.value(f'gpu.all_reduce {operation} {acc} uniform {{}} : (f32) -> (f32)')] * items
         else:
-            left, right = (regs[i] for i in v.args)
-            reg = b.value(f'arith.{v.op}f {left}, {right} : f32')
-        regs.append(reg)
-    b.lines += [f'memref.store {regs[program.result]}, %p{len(inputs)}[{pos}] : {types[-1]}', '}']
-    return b.gpu_module(program.name, types, threads), ((prod(shape)+threads-1)//threads, 1, 1), threads
+            values = [arithmetic(b, v.op, operands) for operands in zip(*(regs[i] for i in v.args))]
+        regs.append(values)
+
+    for slot, reg in enumerate(regs[program.result]):
+        idx, valid = indices[slot], masks[slot]
+        if rowwise and result.shape[-1] == 1:
+            if slot:
+                break
+            idx = row
+            valid = b.value(f'arith.cmpi eq, {lane}, {b.index(0)} : index')
+        b.lines += [f'scf.if {valid} {{', f'memref.store {reg}, %p{len(inputs)}[{idx}] : {types[-1]}', '}']
+    return b.gpu_module(program.name, types, threads), (blocks, 1, 1), threads
