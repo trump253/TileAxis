@@ -40,6 +40,8 @@ def arithmetic(b, op, args):
 
 def lower(program):
     inputs = [v for v in program.values if v.op == 'input']
+    if any(v.dtype != 'f32' or v.op == 'dot' for v in program.values):
+        raise ValueError('FP16 inputs require a terminal dot operation')
     result = program.values[program.result]
     if not result.shape:
         raise ValueError('a kernel must return a tile')

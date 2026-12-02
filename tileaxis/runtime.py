@@ -12,11 +12,12 @@ def checked(result):
 
 
 class Executable:
-    def __init__(self, directory, name, device, grid, threads, specs, result):
+    def __init__(self, directory, name, device, grid, threads, specs, result, alignment):
         self.directory = directory
         self.device = device
         self.grid = grid
         self.threads = threads
+        self.alignment = alignment
         self.specs = specs
         self.shape = result.shape
         self.dtype = {'f32': torch.float32, 'f16': torch.float16}[result.dtype]
@@ -28,6 +29,8 @@ class Executable:
     def __call__(self, *inputs):
         if tensor_specs(inputs) != self.specs or inputs[0].device != self.device:
             raise ValueError('arguments differ from compiled signature')
+        if any(x.data_ptr() % self.alignment for x in inputs):
+            raise ValueError('input pointer alignment differs from compiled schedule')
         with torch.cuda.device(self.device):
             out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
             stream = torch.cuda.current_stream(self.device)
@@ -52,7 +55,7 @@ def tensor_specs(inputs):
     specs = []
     for x in inputs:
         if not (x.is_cuda and x.device == inputs[0].device and x.is_contiguous()
-                and x.dtype == torch.float32 and x.ndim in (1, 2) and x.numel()):
-            raise ValueError('expected nonempty contiguous FP32 CUDA vectors or matrices on one device')
-        specs.append((tuple(x.shape), 'f32'))
+                and x.dtype in (torch.float16, torch.float32) and x.ndim in (1, 2) and x.numel()):
+            raise ValueError('expected nonempty contiguous FP16/FP32 CUDA vectors or matrices on one device')
+        specs.append((tuple(x.shape), 'f16' if x.dtype == torch.float16 else 'f32'))
     return tuple(specs)

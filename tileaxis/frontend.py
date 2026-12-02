@@ -44,6 +44,13 @@ def trace(function, specs):
             return emit('const', (float(node.value),), ())
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
             op = node.func.id
+            if op == 'dot' and len(node.args) == 2 and function.__globals__.get(op) is language.dot:
+                args = tuple(expr(n) for n in node.args)
+                a, b = (values[i] for i in args)
+                if not (a.op == b.op == 'input' and a.dtype == b.dtype == 'f16'
+                        and len(a.shape) == len(b.shape) == 2 and a.shape[1] == b.shape[0]):
+                    raise ValueError('dot expects two FP16 matrices with matching K')
+                return emit(op, args, (a.shape[0], b.shape[1]))
             if op in ('width', 'sum_row', 'max_row', 'rsqrt', 'exp') and len(node.args) == 1:
                 if function.__globals__.get(op) is not getattr(language, op):
                     raise ValueError(f'unbound DSL primitive {op}')

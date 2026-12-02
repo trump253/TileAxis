@@ -28,14 +28,20 @@ def tools_key(sdk, ptxas):
             subprocess.check_output([ptxas, '--version']).splitlines()[-2:])
 
 
-def build(program, device, specs, optimize):
+def build(program, device, specs, optimize, aligned):
     sdk = Path(os.environ.get('TILEAXIS_SDK', DEFAULT_SDK))
     ptxas = shutil.which('ptxas')
     if not ptxas or not (sdk/'bin/mlir-translate').is_file():
         raise RuntimeError('set TILEAXIS_SDK to the MLIR/LLVM prefix and put ptxas on PATH')
     major, minor = torch.cuda.get_device_capability(device)
     chip = f'sm_{major}{minor}'
-    text, grid, threads = lower(program)
+    result = program.values[program.result]
+    alignment = 1
+    if result.op == 'dot':
+        from .dot import lower_dot
+        text, grid, threads, alignment = lower_dot(program, optimize and aligned)
+    else:
+        text, grid, threads = lower(program)
     worker = ROOT / 'lower_device.py'
     plugin = ROOT.parent/'build/libTileAxisPass.so'
     if optimize and not plugin.is_file():
@@ -68,7 +74,7 @@ def build(program, device, specs, optimize):
             except OSError:
                 if not dest.is_dir():
                     raise
-    return Executable(dest, program.name, device, grid, threads, specs, program.values[program.result])
+    return Executable(dest, program.name, device, grid, threads, specs, result, alignment)
 
 
 class kernel:
@@ -77,12 +83,12 @@ class kernel:
         update_wrapper(self, function)
 
     @lru_cache(maxsize=64)
-    def _compile(self, specs, device, optimize):
-        return build(trace(self.function, specs), device, specs, optimize)
+    def _compile(self, specs, device, optimize, aligned):
+        return build(trace(self.function, specs), device, specs, optimize, aligned)
 
     def compile(self, *inputs, optimize=True):
         specs = tensor_specs(inputs)
-        return self._compile(specs, inputs[0].device, optimize)
+        return self._compile(specs, inputs[0].device, optimize, all(x.data_ptr() % 32 == 0 for x in inputs))
 
     def __call__(self, *inputs):
         return self.compile(*inputs)(*inputs)

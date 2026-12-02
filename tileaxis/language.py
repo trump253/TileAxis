@@ -16,3 +16,7 @@ def width(x):
 
 exp = torch.exp
 rsqrt = torch.rsqrt
+
+
+def dot(a, b):
+    return torch.mm(a, b, out_dtype=torch.float32)

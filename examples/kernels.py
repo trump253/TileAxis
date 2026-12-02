@@ -19,3 +19,11 @@ def rmsnorm(x, weight):
 def softmax(x):
     numerator = exp(x - max_row(x))
     return numerator / sum_row(numerator)
+
+
+from tileaxis.language import dot
+
+
+@kernel
+def gemm(a, b):
+    return dot(a, b)
