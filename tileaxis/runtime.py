@@ -55,7 +55,7 @@ def tensor_specs(inputs):
     specs = []
     for x in inputs:
         if not (x.is_cuda and x.device == inputs[0].device and x.is_contiguous()
-                and x.dtype in (torch.float16, torch.float32) and x.ndim in (1, 2) and x.numel()):
-            raise ValueError('expected nonempty contiguous FP16/FP32 CUDA vectors or matrices on one device')
-        specs.append((tuple(x.shape), 'f16' if x.dtype == torch.float16 else 'f32'))
+                and x.dtype in (torch.float16, torch.float32, torch.int32) and x.ndim in (1, 2) and x.numel()):
+            raise ValueError('expected nonempty contiguous FP16/FP32/INT32 CUDA vectors or matrices on one device')
+        specs.append((tuple(x.shape), {torch.float16:'f16', torch.float32:'f32', torch.int32:'i32'}[x.dtype]))
     return tuple(specs)

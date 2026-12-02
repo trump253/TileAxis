@@ -16,11 +16,11 @@ class Builder:
     def index(self, value):
         return self.value(f'arith.constant {value} : index')
 
-    def gpu_module(self, name, types, threads):
+    def gpu_module(self, name, types, threads, scratch=""):
         args = ', '.join(f'%p{i}: {t}' for i, t in enumerate(types))
         block = f'array<i32: {threads}, 1, 1>'
         body = '\n'.join('      ' + line for line in self.lines)
-        return (f'module {{\n  gpu.module @device {{\n    gpu.func @{name}({args}) kernel '
+        return (f'module {{\n  gpu.module @device {{\n    gpu.func @{name}({args}) {scratch}kernel '
                 f'attributes {{known_block_size = {block}}} {{\n{body}\n      gpu.return\n    }}\n  }}\n}}\n')
 
 

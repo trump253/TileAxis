@@ -52,10 +52,20 @@ def trace(function, specs):
             return emit('const', (float(node.value),), ())
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
             op = node.func.id
+            if op == 'unpack_w4' and len(node.args) == 2 and function.__globals__.get(op) is language.unpack_w4:
+                args = tuple(expr(n) for n in node.args)
+                q, scales = (values[i] for i in args)
+                if not (q.op == scales.op == 'input' and q.dtype == 'i32' and scales.dtype == 'f16'
+                        and len(q.shape) == len(scales.shape) == 2 and q.shape[1] == scales.shape[1]):
+                    raise ValueError('unpack_w4 expects packed i32 and f16 scales in [rows,N]')
+                k = 8 * q.shape[0]
+                if k not in (64*scales.shape[0], 128*scales.shape[0]):
+                    raise ValueError('expected complete K-groups of 64 or 128')
+                return emit(op, args, (k, q.shape[1]), 'f16')
             if op == 'dot' and len(node.args) == 2 and function.__globals__.get(op) is language.dot:
                 args = tuple(expr(n) for n in node.args)
                 a, b = (values[i] for i in args)
-                if not (a.op == b.op == 'input' and a.dtype == b.dtype == 'f16'
+                if not (a.op == 'input' and b.op in ('input', 'unpack_w4') and a.dtype == b.dtype == 'f16'
                         and len(a.shape) == len(b.shape) == 2 and a.shape[1] == b.shape[0]):
                     raise ValueError('dot expects two FP16 matrices with matching K')
                 return emit(op, args, (a.shape[0], b.shape[1]))
