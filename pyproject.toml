@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tileaxis"
+version = "0.1.0"
+description = "TileAxis — 基于 MLIR 的 GPU Tile 算子编译器"
+requires-python = ">=3.10"
+dependencies = ["torch", "cuda-bindings>=12,<13"]
+
+[tool.setuptools]
+packages = ["tileaxis"]
