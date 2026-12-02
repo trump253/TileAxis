@@ -1,0 +1,3 @@
+optimize,Kernel Name,Block Size,Grid Size,smsp__inst_executed.sum,launch__registers_per_thread,launch__shared_mem_per_block_static
+False,softmax,"(32, 1, 1)","(4096, 1, 1)",1105920,30,256
+True,softmax,"(32, 1, 1)","(4096, 1, 1)",536576,22,0
