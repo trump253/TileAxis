@@ -38,7 +38,35 @@ def arithmetic(b, op, args):
     return b.value(f'arith.{op}f {args[0]}, {args[1]} : f32')
 
 
-def lower(program):
+def lower_vectors(program, types, live):
+    b = Builder()
+    count = prod(program.values[program.result].shape)
+    block = b.value('gpu.block_id x')
+    lane = b.value('gpu.thread_id x')
+    base = b.value(f'arith.muli {block}, {b.index(128)} : index')
+    thread = b.value(f'arith.addi {base}, {lane} : index')
+    idx = b.value(f'arith.muli {thread}, {b.index(4)} : index')
+    valid = b.value(f'arith.cmpi ult, {idx}, {b.index(count)} : index')
+    b.lines.append(f'scf.if {valid} {{')
+    regs = {}
+    vector = 'vector<4xf32>'
+    for i in sorted(live):
+        v = program.values[i]
+        if v.op == 'input':
+            arg, = v.args
+            reg = b.value(f'vector.load %p{arg}[{idx}] {{alignment = 16 : i64}} : {types[arg]}, {vector}')
+        elif v.op == 'const':
+            reg = b.value(f'arith.constant dense<{v.args[0]:.12e}> : {vector}')
+        else:
+            left, right = (regs[j] for j in v.args)
+            reg = b.value(f'arith.{v.op}f {left}, {right} : {vector}')
+        regs[i] = reg
+    b.lines.extend([f'vector.store {regs[program.result]}, %p{len(types)-1}[{idx}] '
+                    f'{{alignment = 16 : i64}} : {types[-1]}, {vector}', '}'])
+    return b.gpu_module(program.name, types, 128), ((count+511)//512, 1, 1), 128, 16
+
+
+def lower(program, vectorize=False):
     inputs = [v for v in program.values if v.op == 'input']
     live = program.used_values()
     used = [program.values[i] for i in sorted(live)]
@@ -49,6 +77,10 @@ def lower(program):
     if not result.shape:
         raise ValueError('a kernel must return a tile')
     types = [memref(v.shape, v.dtype) for v in inputs] + [memref(result.shape, result.dtype)]
+    if (vectorize and prod(result.shape) % 4 == 0
+            and all(v.shape == result.shape for v in sources)
+            and all(v.op in ('input', 'const', 'add', 'sub', 'mul', 'div') for v in used)):
+        return lower_vectors(program, types, live)
     b = Builder()
     row = b.value('gpu.block_id x')
     lane = b.value('gpu.thread_id x')
@@ -126,4 +158,4 @@ def lower(program):
             idx = b.value(f'arith.addi {start}, {cols[slot]} : index')
             valid = b.value(f'arith.cmpi ult, {cols[slot]}, {stride} : index')
         b.lines += [f'scf.if {valid} {{', f'memref.store {reg}, %p{len(inputs)}[{idx}] : {types[-1]}', '}']
-    return b.gpu_module(program.name, types, threads), (blocks, 1, 1), threads
+    return b.gpu_module(program.name, types, threads), (blocks, 1, 1), threads, 1

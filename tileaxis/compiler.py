@@ -28,7 +28,7 @@ def tools_key(sdk, ptxas):
             subprocess.check_output([ptxas, '--version']).splitlines()[-2:])
 
 
-def build(program, device, specs, optimize, aligned):
+def build(program, device, specs, optimize, align_bytes):
     sdk = Path(os.environ.get('TILEAXIS_SDK', DEFAULT_SDK))
     ptxas = shutil.which('ptxas')
     if not ptxas or not (sdk/'bin/mlir-translate').is_file():
@@ -36,12 +36,11 @@ def build(program, device, specs, optimize, aligned):
     major, minor = torch.cuda.get_device_capability(device)
     chip = f'sm_{major}{minor}'
     result = program.values[program.result]
-    alignment = 1
     if result.op == 'dot':
         from .dot import lower_dot
-        text, grid, threads, alignment = lower_dot(program, optimize and aligned)
+        text, grid, threads, alignment = lower_dot(program, optimize and align_bytes >= 32)
     else:
-        text, grid, threads = lower(program)
+        text, grid, threads, alignment = lower(program, optimize and align_bytes >= 16)
     worker = ROOT / 'lower_device.py'
     plugin = ROOT.parent/'build/libTileAxisPass.so'
     if optimize and not plugin.is_file():
@@ -83,12 +82,14 @@ class kernel:
         update_wrapper(self, function)
 
     @lru_cache(maxsize=64)
-    def _compile(self, specs, device, optimize, aligned):
-        return build(trace(self.function, specs), device, specs, optimize, aligned)
+    def _compile(self, specs, device, optimize, align_bytes):
+        return build(trace(self.function, specs), device, specs, optimize, align_bytes)
 
     def compile(self, *inputs, optimize=True):
         specs = tensor_specs(inputs)
-        return self._compile(specs, inputs[0].device, optimize, all(x.data_ptr() % 32 == 0 for x in inputs))
+        # The index and address proof must survive allocation changes after compilation.
+        align_bytes = min(min(32, addr & -addr) for addr in (x.data_ptr() for x in inputs))
+        return self._compile(specs, inputs[0].device, optimize, align_bytes)
 
     def __call__(self, *inputs):
         return self.compile(*inputs)(*inputs)
