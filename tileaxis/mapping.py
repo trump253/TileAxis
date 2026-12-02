@@ -38,6 +38,35 @@ def arithmetic(b, op, args):
     return b.value(f'arith.{op}f {args[0]}, {args[1]} : f32')
 
 
+def vector_body(b, program, types, live, idx, mask=None):
+    """Emit one FP32x4 elementwise tile at an index supplied by the schedule."""
+    regs = {}
+    vector = 'vector<4xf32>'
+    for i in sorted(live):
+        v = program.values[i]
+        if v.op == 'input':
+            arg, = v.args
+            if mask is not None:
+                zero = b.value(f'arith.constant dense<0.0> : {vector}')
+                reg = b.value(f'vector.maskedload %p{arg}[{idx}], {mask}, {zero} : '
+                              f'{types[arg]}, vector<4xi1>, {vector} into {vector}')
+            else:
+                reg = b.value(f'vector.load %p{arg}[{idx}] {{alignment = 16 : i64}} : {types[arg]}, {vector}')
+        elif v.op == 'const':
+            reg = b.value(f'arith.constant dense<{v.args[0]:.12e}> : {vector}')
+        else:
+            left, right = (regs[j] for j in v.args)
+            reg = b.value(f'arith.{v.op}f {left}, {right} : {vector}')
+        regs[i] = reg
+    out = f'%p{len(types)-1}[{idx}]'
+    if mask is None:
+        b.lines.append(f'vector.store {regs[program.result]}, {out} '
+                       f'{{alignment = 16 : i64}} : {types[-1]}, {vector}')
+    else:
+        b.lines.append(f'vector.maskedstore {out}, {mask}, {regs[program.result]} : '
+                       f'{types[-1]}, vector<4xi1>, {vector}')
+
+
 def lower_vectors(program, types, live):
     b = Builder()
     count = prod(program.values[program.result].shape)
@@ -48,21 +77,8 @@ def lower_vectors(program, types, live):
     idx = b.value(f'arith.muli {thread}, {b.index(4)} : index')
     valid = b.value(f'arith.cmpi ult, {idx}, {b.index(count)} : index')
     b.lines.append(f'scf.if {valid} {{')
-    regs = {}
-    vector = 'vector<4xf32>'
-    for i in sorted(live):
-        v = program.values[i]
-        if v.op == 'input':
-            arg, = v.args
-            reg = b.value(f'vector.load %p{arg}[{idx}] {{alignment = 16 : i64}} : {types[arg]}, {vector}')
-        elif v.op == 'const':
-            reg = b.value(f'arith.constant dense<{v.args[0]:.12e}> : {vector}')
-        else:
-            left, right = (regs[j] for j in v.args)
-            reg = b.value(f'arith.{v.op}f {left}, {right} : {vector}')
-        regs[i] = reg
-    b.lines.extend([f'vector.store {regs[program.result]}, %p{len(types)-1}[{idx}] '
-                    f'{{alignment = 16 : i64}} : {types[-1]}, {vector}', '}'])
+    vector_body(b, program, types, live, idx)
+    b.lines.append('}')
     return b.gpu_module(program.name, types, 128), ((count+511)//512, 1, 1), 128, 16
 
 
